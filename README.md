@@ -9,6 +9,7 @@ An independent Hermes Agent model provider that connects to Google's official `a
 - A required Antigravity `force_ask` workspace hook for commands and writes. The adapter refuses native mode when the hook is absent or changed.
 - A separate ACP resume scope for native mode, so it does not reuse checkpoints from the upstream tool mode.
 - Optional workspace permissions: edits inside the workspace and terminal commands inside Antigravity's sandbox can run without a prompt; permission requests outside that boundary still reach Hermes for one-time approval.
+- In native mode, the adapter opens the Antigravity ACP session without a Hermes MCP server. The official Antigravity runtime owns its coding tool loop; the adapter returns the completed turn to Hermes. This is an intermediate step toward a dedicated Hermes ACP agent runtime, not that runtime itself.
 
 ## Requirements and installation
 
@@ -44,6 +45,7 @@ The plugin launches a long-running local `agy acp` child process and uses a loca
 ```bash
 hermes plugins validate . --install-deps
 python3 -m unittest -v test_native_approval.py
+python3 -m unittest -v test_native_agent_boundary.py test_workspace_permissions.py
 ```
 
 The native approval path was exercised on Ubuntu 24.04 in a Hermes group with one-time approval, denial, file write, and conversation resume. Portability across other Hermes versions and operating systems is not yet established for this fork.

@@ -444,6 +444,11 @@ def mcp_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     return out
 
 
+def session_mcp_tools(tools: list[dict[str, Any]] | None, *, native_tools: bool) -> list[dict[str, Any]]:
+    """Keep the native ACP agent's tool loop inside the official runtime."""
+    return [] if native_tools else mcp_tools(tools)
+
+
 MAX_PROMPT_IMAGES = 8  # bounded: newest N attached; Hermes already replays only its recent window (default 3)
 # MEASURED on agy_acp_server 1.5.2 (2026-11-24): USER_INPUT text is hard-truncated at 192,000 UTF-8 bytes,
 # silently dropping everything after it (including <ACTIVE_REQUEST> at the tail). Keep replays safely below it.
@@ -1600,7 +1605,7 @@ class Conversation:
         # context the connection reader thread happens to hold.
         req_session_id = _capture_hermes_session_id()
         req_model = str(model or "").strip()
-        tools_fp = json.dumps(mcp_tools(tools), sort_keys=True)
+        tools_fp = json.dumps(session_mcp_tools(tools, native_tools=self.native_tools), sort_keys=True)
         tools_digest = hashlib.sha256(tools_fp.encode("utf-8")).hexdigest()
         disk_ckpt: dict[str, Any] | None = None
         if only is None and self.view.consumed == 0 and self._disk_resume_eligible():
@@ -1971,24 +1976,25 @@ class Conversation:
             conn = self._connection(model)
             if not conn.supports_session_resume:
                 return "ACP server does not advertise sessionCapabilities.resume"
-            server = ParkedMcpServer(
-                mcp_tools(tools),
-                lambda call: self._on_call(gen, call),
-                deadline=self.call_deadline,
-                on_deadline=lambda call: self._on_deadline(gen, call),
-            ).start()
+            if not self.native_tools:
+                server = ParkedMcpServer(
+                    session_mcp_tools(tools, native_tools=False),
+                    lambda call: self._on_call(gen, call),
+                    deadline=self.call_deadline,
+                    on_deadline=lambda call: self._on_deadline(gen, call),
+                ).start()
             gate = PermissionGate(
-                server.server_name,
-                server.tool_names,
+                server.server_name if server is not None else "",
+                server.tool_names if server is not None else (),
                 on_foreign_tool_call=None if self.native_tools else lambda _u: self.events.put((gen, "foreign", None)),
-                on_our_tool_completed=server.mark_completed,
+                on_our_tool_completed=server.mark_completed if server is not None else None,
                 native_approval=make_native_approval() if self.native_tools else None,
             )
             try:
                 session = resume_session(
                     conn,
                     session_id=str(ckpt["session_id"]),
-                    mcp_server=server.acp_mcp_server_config(),
+                    mcp_server=server.acp_mcp_server_config() if server is not None else None,
                     gate=gate,
                     model=model,
                     thinking=thinking,
@@ -2064,8 +2070,9 @@ class Conversation:
                 )
                 self._start_prompt(gen, render_delta(resume_delta, self.images, self._seen_sys_msgs))
         if abort is not None:
-            server.retire()
-            server.close()
+            if server is not None:
+                server.retire()
+                server.close()
             session.close()
             raise abort
         return None
@@ -2234,6 +2241,7 @@ class Conversation:
         """Open a fresh session for generation ``gen`` without holding self.lock, then install it."""
         open_exc: Exception | None = None
         session: AcpSession | None = None
+        server: ParkedMcpServer | None = None
         with _acp_open_guard():
             with self.lock:
                 cancelled = token.is_set() or self.closed
@@ -2243,14 +2251,15 @@ class Conversation:
             if superseded:
                 raise ProviderError("superseded while waiting for ACP open lock")
             conn = self._connection(model)
-            server = ParkedMcpServer(mcp_tools(tools), lambda call: self._on_call(gen, call), deadline=self.call_deadline,
-                                     on_deadline=lambda call: self._on_deadline(gen, call)).start()
-            gate = PermissionGate(server.server_name, server.tool_names,
+            if not self.native_tools:
+                server = ParkedMcpServer(session_mcp_tools(tools, native_tools=False), lambda call: self._on_call(gen, call), deadline=self.call_deadline,
+                                         on_deadline=lambda call: self._on_deadline(gen, call)).start()
+            gate = PermissionGate(server.server_name if server is not None else "", server.tool_names if server is not None else (),
                                   on_foreign_tool_call=None if self.native_tools else lambda _u: self.events.put((gen, "foreign", None)),
-                                  on_our_tool_completed=server.mark_completed,
+                                  on_our_tool_completed=server.mark_completed if server is not None else None,
                                   native_approval=make_native_approval() if self.native_tools else None)
             try:
-                session = new_session(conn, mcp_server=server.acp_mcp_server_config(), gate=gate, model=model,
+                session = new_session(conn, mcp_server=server.acp_mcp_server_config() if server is not None else None, gate=gate, model=model,
                                       thinking=thinking, native_tools=self.native_tools)
             except Exception as exc:
                 open_exc = exc
@@ -2259,7 +2268,8 @@ class Conversation:
             with self.lock:
                 if self.conn is conn:
                     self._conn_sessions += 1
-            server.close()
+            if server is not None:
+                server.close()
             failure = _provider_failure_class(exc)
             if failure == "model-unsupported":
                 raise self._fail(
@@ -2309,8 +2319,9 @@ class Conversation:
                             sum(1 for part in prompts for b in part if b.get("type") == "image"))
                 self._start_prompt(gen, prompts[0])
         if abort is not None:
-            server.retire()
-            server.close()
+            if server is not None:
+                server.retire()
+                server.close()
             session.close()  # outside self.lock: session/close may wait on agy
             raise abort
 
