@@ -59,3 +59,45 @@ must not be silently selected for a native-agent profile.
 
 The local plugin's native mode is an intermediate compatibility path until
 these Hermes core changes are implemented and tested.
+
+## Patch & Upgrade Workflow
+
+The dedicated `antigravity_acp` Hermes core runtime and public external-runtime
+approval API are packaged as a standalone patch in this repository:
+
+- Patch: [`patches/hermes-antigravity-acp-runtime.patch`](../patches/hermes-antigravity-acp-runtime.patch)
+- Safe updater: [`scripts/hermes-update-antigravity.sh`](../scripts/hermes-update-antigravity.sh)
+
+### Applying the patch to a clean Hermes checkout
+
+```bash
+cd "${HERMES_HOME:-$HOME/.hermes}/hermes-agent"
+git apply --check /path/to/patches/hermes-antigravity-acp-runtime.patch
+git apply /path/to/patches/hermes-antigravity-acp-runtime.patch
+```
+
+Enable it in your Antigravity profile `config.yaml`:
+
+```yaml
+model:
+  default: gemini-4-carbon-medium
+  provider: antigravity-acp
+  antigravity_runtime: antigravity_acp
+  antigravity_workspace: /path/to/your/workspace
+```
+
+### Upgrading Hermes without losing the patch
+
+Install the patch and updater script on the host:
+
+```bash
+mkdir -p "${HERMES_HOME:-$HOME/.hermes}/patches" "$HOME/.local/bin"
+cp patches/hermes-antigravity-acp-runtime.patch "${HERMES_HOME:-$HOME/.hermes}/patches/antigravity-acp-runtime.patch"
+cp scripts/hermes-update-antigravity.sh "$HOME/.local/bin/hermes-update-antigravity"
+chmod +x "$HOME/.local/bin/hermes-update-antigravity"
+```
+
+Then run `hermes-update-antigravity` instead of `hermes update` directly. It
+verifies no unrelated dirty files exist, reverts the managed patch files, runs
+`hermes update`, re-applies the patch with `--3way`, and runs `py_compile` plus
+`tests/agent/test_antigravity_acp_runtime.py`.

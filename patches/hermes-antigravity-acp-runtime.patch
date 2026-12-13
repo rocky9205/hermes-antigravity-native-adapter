@@ -1,0 +1,1782 @@
+From 2ac3bbdb63942923ebf8fae473b8e232acaf5a29 Mon Sep 17 00:00:00 2001
+From: Hermes Dev <hermes@local>
+Date: Sun, 13 Dec 2026 07:59:31 +0000
+Subject: [PATCH] feat(runtime): add dedicated antigravity_acp runtime and
+ external approval API
+
+---
+ agent/agent_init.py                         |   1 +
+ agent/antigravity_acp_runtime.py            | 322 +++++++++++
+ agent/conversation_loop.py                  |  22 +-
+ agent/interrupt_control.py                  |  14 +
+ agent/prompt_cache_lifecycle/edge.py        |   4 +-
+ agent/skills_index_delta.py                 |   2 +-
+ agent/surface_switch.py                     |   2 +-
+ agent/transports/antigravity_acp_session.py | 609 ++++++++++++++++++++
+ agent/turn_context.py                       |   4 +-
+ agent/turn_facade.py                        |   1 +
+ approval/__init__.py                        |   4 +
+ approval/external_runtime.py                | 123 ++++
+ hermes_cli/runtime_provider.py              |  28 +-
+ run_agent.py                                |   7 +
+ tests/agent/test_antigravity_acp_runtime.py | 434 ++++++++++++++
+ 15 files changed, 1569 insertions(+), 8 deletions(-)
+ create mode 100644 agent/antigravity_acp_runtime.py
+ create mode 100644 agent/transports/antigravity_acp_session.py
+ create mode 100644 approval/external_runtime.py
+ create mode 100644 tests/agent/test_antigravity_acp_runtime.py
+
+diff --git a/agent/agent_init.py b/agent/agent_init.py
+index 7b4f54ca70..0bfb2a3388 100644
+--- a/agent/agent_init.py
++++ b/agent/agent_init.py
+@@ -272,6 +272,7 @@ class CompressionSettings(SimpleNamespace):
+ _EXPLICIT_API_MODES = {
+     "chat_completions", "codex_responses", "anthropic_messages", "bedrock_converse",
+     "codex_app_server",
++    "antigravity_acp",
+ }
+ 
+ 
+diff --git a/agent/antigravity_acp_runtime.py b/agent/antigravity_acp_runtime.py
+new file mode 100644
+index 0000000000..fa71125026
+--- /dev/null
++++ b/agent/antigravity_acp_runtime.py
+@@ -0,0 +1,322 @@
++"""Dedicated Hermes turn runtime backed by official ``agy acp``."""
++
++from __future__ import annotations
++
++import contextvars
++import logging
++import os
++import shutil
++from contextlib import suppress
++from typing import Any
++
++from agent.transports.antigravity_acp_session import (
++    AntigravityAcpResumeError,
++    AntigravityAcpSession,
++    AntigravityAcpTurnResult,
++)
++
++logger = logging.getLogger(__name__)
++
++ANTIGRAVITY_ACP_SESSION_ID_KEY = "antigravity_acp_session_id"
++_RESUME_NOTICE = "Antigravity ACP session could not be resumed; starting a new one."
++
++
++def _stored_antigravity_session_id(agent: Any) -> str | None:
++    db = getattr(agent, "_session_db", None)
++    session_id = getattr(agent, "session_id", None)
++    if db is None or not session_id:
++        return None
++    try:
++        from agent.agent_init_session import agent_interface
++        store = agent_interface(agent)
++        getter = store.sessions.get_model_config_value if store is not None else db.get_session_model_config_value
++        val = getter(session_id, ANTIGRAVITY_ACP_SESSION_ID_KEY)
++        return val if isinstance(val, str) and val.strip() else None
++    except Exception:
++        logger.debug("failed to read stored antigravity_acp_session_id", exc_info=True)
++        return None
++
++
++def _store_antigravity_session_id(agent: Any, acp_session_id: str | None) -> None:
++    db = getattr(agent, "_session_db", None)
++    session_id = getattr(agent, "session_id", None)
++    if db is None or not session_id:
++        return
++    try:
++        from agent.agent_init_session import agent_interface
++        store = agent_interface(agent)
++        patcher = store.sessions.patch_model_config if store is not None else db.patch_session_model_config
++        patcher(session_id, {ANTIGRAVITY_ACP_SESSION_ID_KEY: acp_session_id})
++    except Exception:
++        logger.warning("antigravity_acp_session_id could not be stored on session row", exc_info=True)
++
++
++def close_antigravity_acp_session(agent: Any) -> None:
++    session = getattr(agent, "_antigravity_acp_session", None)
++    if session is not None:
++        agent._antigravity_acp_session = None
++        with suppress(Exception):
++            session.close()
++
++
++def _resolve_cwd(agent: Any) -> str:
++    for attr in ("antigravity_workspace_dir", "workspace_dir"):
++        val = getattr(agent, attr, None)
++        if isinstance(val, str) and val.strip():
++            return os.path.realpath(val.strip())
++    with suppress(Exception):
++        from hermes_cli.config import load_config
++        cfg = load_config() or {}
++        model_cfg = cfg.get("model") if isinstance(cfg, dict) else None
++        if isinstance(model_cfg, dict):
++            ws = model_cfg.get("antigravity_workspace")
++            if isinstance(ws, str) and ws.strip():
++                return os.path.realpath(ws.strip())
++    with suppress(Exception):
++        from gateway.session_context import get_session_env
++        env_cwd = get_session_env("HERMES_ANTIGRAVITY_NATIVE_CWD", "")
++        if isinstance(env_cwd, str) and env_cwd.strip():
++            return os.path.realpath(env_cwd.strip())
++    env_cwd = os.environ.get("HERMES_ANTIGRAVITY_NATIVE_CWD", "")
++    if isinstance(env_cwd, str) and env_cwd.strip():
++        return os.path.realpath(env_cwd.strip())
++    with suppress(Exception):
++        from agent.runtime_cwd import resolve_agent_cwd
++        cwd = resolve_agent_cwd(agent)
++        if cwd:
++            return os.path.realpath(cwd)
++    val = getattr(agent, "cwd", None)
++    if isinstance(val, str) and val.strip():
++        return os.path.realpath(val.strip())
++    return os.path.realpath(os.getcwd())
++
++
++def _resolve_command_and_args(agent: Any, cwd: str) -> tuple[str, list[str]]:
++    cmd = (
++        getattr(agent, "antigravity_acp_command", None)
++        or getattr(agent, "acp_command", None)
++        or os.environ.get("HERMES_ANTIGRAVITY_ACP_COMMAND")
++        or shutil.which("agy")
++        or os.path.expanduser("~/.local/bin/agy")
++    )
++    explicit_args = getattr(agent, "antigravity_acp_args", None)
++    if isinstance(explicit_args, (list, tuple)) and explicit_args:
++        args = [str(a) for a in explicit_args]
++    else:
++        args = ["acp", "--sandbox", "--add-dir", cwd]
++    return str(cmd), args
++
++
++def _resolve_gateway_session_key(agent: Any) -> str:
++    with suppress(Exception):
++        from gateway.session_context import bound_session_key, get_session_env
++        key = bound_session_key() or get_session_env("HERMES_SESSION_KEY", "")
++        if key:
++            return str(key).strip()
++    for attr in ("session_key", "_gateway_session_key"):
++        val = getattr(agent, attr, None)
++        if isinstance(val, str) and val.strip():
++            return val.strip()
++    return ""
++
++
++def _ensure_antigravity_session(agent: Any) -> AntigravityAcpSession:
++    cwd = _resolve_cwd(agent)
++    hermes_sid = str(getattr(agent, "session_id", None) or "")
++    existing = getattr(agent, "_antigravity_acp_session", None)
++    if existing is not None:
++        if existing.hermes_session_id == hermes_sid and existing.cwd == cwd and not existing._closed:
++            return existing
++        close_antigravity_acp_session(agent)
++
++    cmd, args = _resolve_command_and_args(agent, cwd)
++    resume_sid = _stored_antigravity_session_id(agent)
++    validate_policy = bool(getattr(agent, "_antigravity_validate_policy", True))
++    settings_path = getattr(agent, "_antigravity_settings_path", None)
++    env = getattr(agent, "_antigravity_env", None)
++
++    session = AntigravityAcpSession(
++        command=cmd,
++        args=args,
++        cwd=cwd,
++        hermes_session_id=hermes_sid,
++        resume_session_id=resume_sid,
++        model=getattr(agent, "model", None),
++        env=env,
++        validate_policy=validate_policy,
++        settings_path=settings_path,
++    )
++    agent._antigravity_acp_session = session
++    return session
++
++
++def _consume_interrupt(agent: Any, runtime_interrupted: bool = False) -> tuple[bool, Any]:
++    with suppress(Exception):
++        from agent.interrupt_control import consume_turn_interrupt
++        return consume_turn_interrupt(agent, runtime_interrupted)
++    return bool(runtime_interrupted or getattr(agent, "_interrupted", False)), None
++
++
++def _turn_result(
++    interrupt: tuple[bool, Any],
++    messages: list[dict[str, Any]],
++    *,
++    api_calls: int,
++    completed: bool,
++    error: Any,
++    final_response: Any,
++    **extra: Any,
++) -> dict[str, Any]:
++    user_interrupted, interrupt_message = interrupt
++    return {
++        "final_response": final_response,
++        "messages": messages,
++        "api_calls": api_calls,
++        "completed": completed,
++        "partial": not completed,
++        "interrupted": user_interrupted,
++        **({"interrupt_message": interrupt_message} if interrupt_message else {}),
++        "error": error,
++        **extra,
++    }
++
++
++def _persist_projected_messages(agent: Any, turn: AntigravityAcpTurnResult, messages: list[dict[str, Any]]) -> bool:
++    if not turn.projected_messages:
++        return False
++    try:
++        from agent.message_metadata import append_message
++        for msg in turn.projected_messages:
++            append_message(messages, msg)
++    except Exception:
++        messages.extend(turn.projected_messages)
++    db = getattr(agent, "_session_db", None)
++    if db is None:
++        return False
++    flush_fn = getattr(agent, "_flush_messages_to_session_db", None)
++    if not callable(flush_fn):
++        return False
++    try:
++        return flush_fn(messages) is True
++    except Exception:
++        logger.warning("antigravity_acp projected-message flush failed", exc_info=True)
++        return False
++
++
++def _make_approval_handler(agent: Any) -> Any:
++    ctx = contextvars.copy_context()
++    session_key = _resolve_gateway_session_key(agent)
++
++    def handle_permission(params: dict[str, Any]) -> bool:
++        call = params.get("toolCall")
++        if not isinstance(call, dict):
++            return False
++        call_id = str(call.get("toolCallId") or "").strip()
++        title = str(call.get("title") or "").strip()
++        raw = call.get("rawInput")
++        if not call_id or not title or not isinstance(raw, dict):
++            return False
++
++        def ask() -> bool:
++            from approval import request_external_runtime_approval
++            res = request_external_runtime_approval(
++                session_key=session_key,
++                request_id=call_id,
++                title=title,
++                arguments=raw,
++                runtime_name="antigravity_acp",
++                description="Antigravity requests a native tool action",
++            )
++            return res.get("approved") is True
++
++        return bool(ctx.copy().run(ask))
++
++    return handle_permission
++
++
++def run_antigravity_acp_turn(
++    agent: Any,
++    *,
++    user_message: str,
++    original_user_message: Any,
++    messages: list[dict[str, Any]],
++    effective_task_id: str = "",
++    should_review_memory: bool = False,
++    turn_id: Any = None,
++    stream_callback: Any = None,
++) -> dict[str, Any]:
++    """Execute one complete turn via the dedicated Antigravity ACP runtime."""
++    _ = (original_user_message, effective_task_id, should_review_memory)
++    session = _ensure_antigravity_session(agent)
++    try:
++        try:
++            session.ensure_started()
++        except AntigravityAcpResumeError as exc:
++            logger.warning("%s; starting fresh session (session=%s)", exc, getattr(agent, "session_id", None))
++            _store_antigravity_session_id(agent, None)
++            emit = getattr(agent, "_emit_diagnostic_status", None)
++            if callable(emit):
++                with suppress(Exception):
++                    emit(_RESUME_NOTICE)
++            close_antigravity_acp_session(agent)
++            session = _ensure_antigravity_session(agent)
++            session.ensure_started()
++
++        cb = stream_callback if callable(stream_callback) else getattr(agent, "_stream_callback", None)
++        turn = session.run_turn(
++            user_input=str(user_message),
++            model=getattr(agent, "model", None),
++            on_text_delta=cb if callable(cb) else None,
++            approval_handler=_make_approval_handler(agent),
++        )
++    except Exception as exc:
++        logger.exception("antigravity_acp turn failed")
++        close_antigravity_acp_session(agent)
++        return _turn_result(
++            _consume_interrupt(agent),
++            messages,
++            api_calls=0,
++            completed=False,
++            error=str(exc),
++            final_response=f"Antigravity ACP turn failed: {exc}",
++        )
++
++    interrupt = _consume_interrupt(agent, turn.interrupted)
++    if turn.should_retire:
++        logger.warning("antigravity_acp session retired (error=%s)", turn.error)
++        close_antigravity_acp_session(agent)
++
++    final_response = turn.final_text
++    reply_extra: dict[str, Any] = {}
++    held = getattr(agent, "_hold_stream", False)
++    if turn.final_text and (not turn.interrupted or held):
++        with suppress(Exception):
++            from agent.turn_finalizer import apply_llm_output_transform, public_pre_transform
++            final_response, transformed, pre_transform = apply_llm_output_transform(
++                agent, turn.final_text, turn_id=turn_id
++            )
++            if transformed:
++                for row in reversed(turn.projected_messages):
++                    if row.get("role") == "assistant" and row.get("content") == turn.final_text:
++                        row["content"] = final_response
++                        break
++            reply_extra = {
++                "response_transformed": transformed,
++                "pre_transform_response": public_pre_transform(agent, pre_transform),
++            }
++
++    persisted = _persist_projected_messages(agent, turn, messages)
++    if persisted and not turn.should_retire:
++        _store_antigravity_session_id(agent, turn.session_id)
++
++    return _turn_result(
++        interrupt,
++        messages,
++        api_calls=1,
++        completed=not turn.interrupted and turn.error is None,
++        error=turn.error,
++        final_response=final_response,
++        agent_persisted=persisted,
++        antigravity_acp_session_id=turn.session_id,
++        **reply_extra,
++    )
+diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+index 4863bf2f44..535ce05c0b 100644
+--- a/agent/conversation_loop.py
++++ b/agent/conversation_loop.py
+@@ -1629,7 +1629,27 @@ def _turn_without_loop(agent: Any, s: _LoopState, block_message: str) -> Optiona
+     if block_message:
+         s.final_response, s._turn_exit_reason = block_message, PRE_LLM_BLOCK_EXIT_REASON
+         return _finalize_from_state(agent, s)
+-    return _codex_app_server_turn(agent, s) if agent.api_mode == "codex_app_server" else None
++    if agent.api_mode == "codex_app_server":
++        return _codex_app_server_turn(agent, s)
++    if agent.api_mode == "antigravity_acp":
++        return _antigravity_acp_turn(agent, s)
++    return None
++
++
++def _antigravity_acp_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
++    """Dispatch one complete turn to the dedicated Antigravity ACP runtime."""
++    user_input = s.user_message
++    if isinstance(user_input, str) and getattr(s, "_spoken_reply_note", None):
++        user_input = f"{user_input}\n\n{s._spoken_reply_note}"
++    return agent._run_antigravity_acp_turn(
++        user_message=user_input,
++        original_user_message=s.original_user_message,
++        messages=s.messages,
++        effective_task_id=s.effective_task_id,
++        should_review_memory=s._should_review_memory,
++        turn_id=s.turn_id,
++        stream_callback=getattr(s, "stream_callback", None),
++    )
+ 
+ 
+ def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
+diff --git a/agent/interrupt_control.py b/agent/interrupt_control.py
+index 53565c48bd..f4c4bee10d 100644
+--- a/agent/interrupt_control.py
++++ b/agent/interrupt_control.py
+@@ -182,6 +182,14 @@ def _ic_codex_method(agent, name: str):
+     return method if callable(method) else None
+ 
+ 
++def _ic_antigravity_acp_method(agent, name: str):
++    """Antigravity ACP owns its model/tool loop; return its ``name`` hook or None."""
++    if getattr(agent, "api_mode", None) != "antigravity_acp":
++        return None
++    method = getattr(getattr(agent, "_antigravity_acp_session", None), name, None)
++    return method if callable(method) else None
++
++
+ def _ic_abort_active_request(agent, reason: str, failure_log: str) -> None:
+     """Shut the registered in-flight request's sockets (cron turns register their client here)."""
+     abort = getattr(agent, "_active_request_abort", None)
+@@ -322,6 +330,12 @@ class InterruptControlMixin:
+                 _request_interrupt()
+             except Exception:
+                 logger.debug("Failed to interrupt Codex app-server turn", exc_info=True)
++        _ag_interrupt = _ic_antigravity_acp_method(self, "request_interrupt")
++        if _ag_interrupt is not None:
++            try:
++                _ag_interrupt()
++            except Exception:
++                logger.debug("Failed to interrupt Antigravity ACP turn", exc_info=True)
+ 
+         # Cron turns request on the conversation thread (no nested interrupt-worker deadlock); their client
+         # is registered here so this cross-thread interrupt can still shut the sockets.
+diff --git a/agent/prompt_cache_lifecycle/edge.py b/agent/prompt_cache_lifecycle/edge.py
+index d5625024a5..3f27a01b3d 100644
+--- a/agent/prompt_cache_lifecycle/edge.py
++++ b/agent/prompt_cache_lifecycle/edge.py
+@@ -110,8 +110,8 @@ def _session_gate(agent: Any) -> Optional[str]:
+     """Why *agent*'s chat is never compacted at the cache edge, or None (cheap checks only)."""
+     if agent is None or not getattr(agent, "compression_enabled", False):
+         return "disabled"
+-    if getattr(agent, "api_mode", None) == "codex_app_server":
+-        return "codex_app_server"
++    if getattr(agent, "api_mode", None) in ("codex_app_server", "antigravity_acp"):
++        return str(getattr(agent, "api_mode", None))
+     if not human_paced(agent):
+         return "machine_paced"
+     threshold = getattr(getattr(agent, "context_compressor", None), "threshold_tokens", 0) or 0
+diff --git a/agent/skills_index_delta.py b/agent/skills_index_delta.py
+index 9020b690c7..73b032832d 100644
+--- a/agent/skills_index_delta.py
++++ b/agent/skills_index_delta.py
+@@ -107,7 +107,7 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any)
+     embedder-supplied prompt), and announcing the whole catalog there would only add noise. MoA and
+     codex_app_server turns never stamp the ``api_content`` sidecar, so the note could not be read
+     back from the transcript; those modes skip it, like the surface-switch note."""
+-    if getattr(agent, "provider", None) == "moa" or getattr(agent, "api_mode", None) == "codex_app_server":
++    if getattr(agent, "provider", None) == "moa" or getattr(agent, "api_mode", None) in ("codex_app_server", "antigravity_acp"):
+         return False
+     stored = index_entries(prompt)
+     if not stored:
+diff --git a/agent/surface_switch.py b/agent/surface_switch.py
+index 0b073f6f6e..c20428128f 100644
+--- a/agent/surface_switch.py
++++ b/agent/surface_switch.py
+@@ -114,7 +114,7 @@ def stage_surface_switch_note(agent: Any, prompt: str, conversation_history: Any
+     MoA and codex_app_server turns never stamp the ``api_content`` sidecar, so the note could not
+     be read back and would be re-sent every turn; those modes keep the stored prompt and skip the
+     note entirely."""
+-    if getattr(agent, "provider", None) == "moa" or getattr(agent, "api_mode", None) == "codex_app_server":
++    if getattr(agent, "provider", None) == "moa" or getattr(agent, "api_mode", None) in ("codex_app_server", "antigravity_acp"):
+         return False
+     current = str(getattr(agent, "platform", "") or "").strip()
+     if not current:
+diff --git a/agent/transports/antigravity_acp_session.py b/agent/transports/antigravity_acp_session.py
+new file mode 100644
+index 0000000000..fbe525440b
+--- /dev/null
++++ b/agent/transports/antigravity_acp_session.py
+@@ -0,0 +1,609 @@
++"""Dedicated Antigravity ACP transport and session lifecycle for Hermes core."""
++
++from __future__ import annotations
++
++import json
++import logging
++import os
++import subprocess
++import threading
++import uuid
++from dataclasses import dataclass, field
++from pathlib import Path
++from typing import Any, Callable, Mapping, Sequence
++
++logger = logging.getLogger(__name__)
++
++_INITIALIZE_PARAMS = {
++    "protocolVersion": 1,
++    "clientCapabilities": {
++        "fs": {"readTextFile": False, "writeTextFile": False},
++        "terminal": False,
++    },
++    "clientInfo": {
++        "name": "hermes-antigravity-acp-runtime",
++        "title": "Hermes Antigravity ACP Runtime",
++        "version": "0.1.0",
++    },
++}
++
++_ALL_ACP_TOOLS = [
++    "view_file", "view_file_outline", "view_code_item", "multimodal_view_file", "list_dir", "list_directory",
++    "find_by_name", "grep_search", "code_search", "codebase_search", "write_to_file", "write_file",
++    "edit_file", "replace_file_content", "multi_edit", "delete_directory", "run_command", "read_terminal",
++    "read_url_content", "read_url", "search_web", "read_browser_page", "fetch_media", "generate_image",
++    "execute_notebook", "invoke_subagent", "manage_subagents", "manage_task", "run_workflow", "skill_search",
++    "trajectory_search", "list_resources", "read_resource", "read_file", "send_message", "schedule",
++    "define_subagent", "swarm", "ask_question", "browser_get_dom", "browser_get_network_request",
++    "browser_list_network_requests", "capture_browser_console_logs", "capture_browser_screenshot",
++    "list_browser_pages", "command_status", "search_in_file", "view_content_chunk", "read_board",
++    "manage_inbox", "notify_user", "list_permissions", "list_plugin_accounts", "search_marketplace",
++    "swarm_wait",
++]
++
++NATIVE_CODING_TOOLS = frozenset({
++    "read_file", "view_file", "view_file_outline", "view_code_item",
++    "list_dir", "list_directory", "find_by_name", "grep_search",
++    "code_search", "codebase_search", "search_in_file",
++    "run_command", "write_file", "edit_file", "command_status", "read_terminal",
++})
++
++_DISABLED_NATIVE_TOOLS = [name for name in _ALL_ACP_TOOLS if name not in NATIVE_CODING_TOOLS]
++
++_STOP_REASON_FINISH = {
++    "end_turn": "stop",
++    "max_tokens": "length",
++    "max_turn_requests": "length",
++    "refusal": "content_filter",
++    "cancelled": "cancelled",
++}
++
++
++class AntigravityAcpError(RuntimeError):
++    """Base error for Antigravity ACP transport/session failures."""
++
++
++class AntigravityAcpResumeError(AntigravityAcpError):
++    """Raised when an existing ACP session cannot be safely resumed."""
++
++
++class AntigravityWorkspacePolicyError(ValueError):
++    """Raised when sandbox launch args or CLI settings violate workspace policy."""
++
++
++@dataclass
++class AntigravityAcpTurnResult:
++    session_id: str
++    final_text: str
++    projected_messages: list[dict[str, Any]] = field(default_factory=list)
++    interrupted: bool = False
++    error: str | None = None
++    stop_reason: str = "end_turn"
++    usage: dict[str, Any] = field(default_factory=dict)
++    tool_iterations: int = 0
++    should_retire: bool = False
++
++
++def validate_antigravity_workspace_launch(
++    command: str,
++    args: Sequence[str],
++    cwd: str,
++    *,
++    settings_path: Path | str | None = None,
++) -> None:
++    """Validate sandbox launch arguments and CLI settings fail-closed."""
++    if not command or not str(command).strip():
++        raise AntigravityWorkspacePolicyError("Antigravity ACP command must be non-empty")
++    if not cwd or not os.path.isabs(cwd):
++        raise AntigravityWorkspacePolicyError("Antigravity workspace cwd must be an absolute path")
++    real_cwd = os.path.realpath(cwd)
++    if tuple(args) != ("acp", "--sandbox", "--add-dir", real_cwd):
++        raise AntigravityWorkspacePolicyError(
++            f"Antigravity ACP args must be (acp, --sandbox, --add-dir, {real_cwd!r}), got {tuple(args)!r}"
++        )
++    path = Path(settings_path) if settings_path is not None else (Path.home() / ".gemini/antigravity-cli/settings.json")
++    try:
++        config = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, ValueError) as exc:
++        raise AntigravityWorkspacePolicyError(f"Unreadable Antigravity CLI settings at {path}") from exc
++    if not isinstance(config, dict):
++        raise AntigravityWorkspacePolicyError("Antigravity CLI settings must be a JSON object")
++    allow = (config.get("permissions") or {}).get("allow", []) if isinstance(config.get("permissions"), dict) else []
++    expected_allow = [f"write_file({real_cwd})"]
++    if (
++        config.get("agentMode") != "accept-edits"
++        or config.get("enableTerminalSandbox") is not True
++        or config.get("toolPermission") != "proceed-in-sandbox"
++        or config.get("allowNonWorkspaceAccess") in (True, "on")
++        or allow != expected_allow
++    ):
++        raise AntigravityWorkspacePolicyError("Antigravity workspace CLI settings do not match the approved sandbox policy")
++
++
++def _extract_chunk_text(update: dict[str, Any]) -> str:
++    content = update.get("content")
++    if isinstance(content, dict):
++        if content.get("type") == "text" and isinstance(content.get("text"), str):
++            return content["text"]
++        if isinstance(content.get("text"), str):
++            return content["text"]
++    elif isinstance(content, list):
++        parts: list[str] = []
++        for item in content:
++            if isinstance(item, dict) and isinstance(item.get("text"), str):
++                parts.append(item["text"])
++        return "".join(parts)
++    elif isinstance(content, str):
++        return content
++    text = update.get("text")
++    return text if isinstance(text, str) else ""
++
++
++def _reported_model(payload: dict[str, Any]) -> str:
++    for option in payload.get("configOptions") or []:
++        if not isinstance(option, dict) or "model" not in (option.get("category"), option.get("id")):
++            continue
++        current = str(option.get("currentValue") or "").strip()
++        if current:
++            return current
++    models = payload.get("models")
++    if isinstance(models, dict):
++        current = str(models.get("currentModelId") or "").strip()
++        if current:
++            return current
++    return ""
++
++
++class _PendingRpc:
++    __slots__ = ("error", "event", "result")
++
++    def __init__(self) -> None:
++        self.event = threading.Event()
++        self.result: Any = None
++        self.error: Exception | None = None
++
++
++class AntigravityAcpSession:
++    """Owns one ``agy acp`` child process and its active ACP session."""
++
++    def __init__(
++        self,
++        *,
++        command: str,
++        args: Sequence[str],
++        cwd: str,
++        hermes_session_id: str,
++        resume_session_id: str | None = None,
++        model: str | None = None,
++        env: Mapping[str, str] | None = None,
++        validate_policy: bool = True,
++        settings_path: Path | str | None = None,
++    ) -> None:
++        self.command = str(command)
++        self.args = list(args)
++        self.cwd = os.path.realpath(cwd)
++        self.hermes_session_id = str(hermes_session_id or "")
++        self.resume_session_id = str(resume_session_id).strip() if resume_session_id else None
++        self.requested_model = str(model).strip() if model else ""
++        self.env = dict(env) if env is not None else None
++        self.validate_policy = validate_policy
++        self.settings_path = settings_path
++
++        self.session_id: str = ""
++        self.effective_model: str = ""
++        self.surface: dict[str, Any] = {}
++        self.supports_resume: bool = False
++
++        self._proc: subprocess.Popen[str] | None = None
++        self._write_lock = threading.Lock()
++        self._state_lock = threading.Lock()
++        self._pending: dict[int | str, _PendingRpc] = {}
++        self._pending_permissions: set[int | str] = set()
++        self._next_id = 0
++        self._reader_thread: threading.Thread | None = None
++        self._stderr_thread: threading.Thread | None = None
++        self._closed = False
++        self._initialized = False
++
++        # Per-turn transient callbacks and accumulators
++        self._turn_lock = threading.Lock()
++        self._turn_active = False
++        self._turn_interrupted = False
++        self._turn_text_chunks: list[str] = []
++        self._turn_tool_calls_seen: set[str] = set()
++        self._turn_usage: dict[str, Any] = {}
++        self._turn_on_text_delta: Callable[[str], None] | None = None
++        self._turn_on_progress: Callable[[dict[str, Any]], None] | None = None
++        self._turn_approval_handler: Callable[[dict[str, Any]], bool] | None = None
++
++    def _spawn_if_needed(self) -> None:
++        if self._closed:
++            raise AntigravityAcpError("Antigravity ACP session is closed")
++        if self._proc is not None and self._proc.poll() is None:
++            return
++        if self.validate_policy:
++            validate_antigravity_workspace_launch(
++                self.command, self.args, self.cwd, settings_path=self.settings_path
++            )
++        child_env = os.environ.copy()
++        if self.env:
++            child_env.update(self.env)
++        self._proc = subprocess.Popen(
++            [self.command, *self.args],
++            cwd=self.cwd,
++            stdin=subprocess.PIPE,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++            encoding="utf-8",
++            errors="replace",
++            bufsize=1,
++            env=child_env,
++        )
++        self._reader_thread = threading.Thread(
++            target=self._reader_loop, name="agy-acp-reader", daemon=True
++        )
++        self._stderr_thread = threading.Thread(
++            target=self._stderr_loop, name="agy-acp-stderr", daemon=True
++        )
++        self._reader_thread.start()
++        self._stderr_thread.start()
++
++    def _send_json(self, payload: dict[str, Any]) -> None:
++        proc = self._proc
++        if proc is None or proc.stdin is None or proc.poll() is not None:
++            raise AntigravityAcpError("Antigravity ACP process is not running")
++        line = json.dumps(payload, ensure_ascii=False)
++        with self._write_lock:
++            if proc.stdin.closed:
++                raise AntigravityAcpError("Antigravity ACP stdin is closed")
++            proc.stdin.write(line + "\n")
++            proc.stdin.flush()
++
++    def request(self, method: str, params: dict[str, Any] | None = None, *, timeout: float | None = 60.0) -> Any:
++        self._spawn_if_needed()
++        with self._state_lock:
++            self._next_id += 1
++            req_id = self._next_id
++            pending = _PendingRpc()
++            self._pending[req_id] = pending
++        try:
++            self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}})
++        except Exception:
++            with self._state_lock:
++                self._pending.pop(req_id, None)
++            raise
++        if not pending.event.wait(timeout=timeout):
++            with self._state_lock:
++                self._pending.pop(req_id, None)
++            raise AntigravityAcpError(f"ACP request {method} timed out after {timeout}s")
++        if pending.error is not None:
++            raise pending.error
++        return pending.result
++
++    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
++        self._send_json({"jsonrpc": "2.0", "method": method, "params": params or {}})
++
++    def _reply_permission(self, req_id: int | str, result: dict[str, Any]) -> None:
++        with self._state_lock:
++            if req_id not in self._pending_permissions:
++                return
++            self._pending_permissions.discard(req_id)
++        try:
++            self._send_json({"jsonrpc": "2.0", "id": req_id, "result": result})
++        except Exception:
++            logger.debug("failed to send permission response", exc_info=True)
++
++    def _handle_permission_request(self, req_id: int | str, params: dict[str, Any]) -> None:
++        try:
++            options = params.get("options") or []
++            allow_once_id = None
++            for opt in options:
++                if isinstance(opt, dict) and opt.get("kind") == "allow_once" and opt.get("optionId"):
++                    allow_once_id = str(opt["optionId"])
++                    break
++            handler = self._turn_approval_handler
++            approved = False
++            if allow_once_id and callable(handler):
++                approved = bool(handler(params))
++            if approved and allow_once_id:
++                self._reply_permission(req_id, {"outcome": {"outcome": "selected", "optionId": allow_once_id}})
++            else:
++                self._reply_permission(req_id, {"outcome": {"outcome": "cancelled"}})
++        except Exception:
++            logger.exception("permission handler failed; failing closed")
++            self._reply_permission(req_id, {"outcome": {"outcome": "cancelled"}})
++
++    def _reader_loop(self) -> None:
++        proc = self._proc
++        if proc is None or proc.stdout is None:
++            return
++        try:
++            for raw_line in proc.stdout:
++                line = raw_line.strip()
++                if not line:
++                    continue
++                try:
++                    msg = json.loads(line)
++                except ValueError:
++                    continue
++                if not isinstance(msg, dict):
++                    continue
++                if "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
++                    req_id = msg["id"]
++                    with self._state_lock:
++                        pending = self._pending.pop(req_id, None)
++                    if pending is not None:
++                        if "error" in msg and msg["error"] is not None:
++                            err = msg["error"]
++                            code = err.get("code") if isinstance(err, dict) else -1
++                            emsg = err.get("message") if isinstance(err, dict) else str(err)
++                            pending.error = AntigravityAcpError(f"ACP error {code}: {emsg}")
++                        else:
++                            pending.result = msg.get("result")
++                        pending.event.set()
++                elif msg.get("method") == "session/request_permission" and "id" in msg:
++                    req_id = msg["id"]
++                    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
++                    with self._state_lock:
++                        self._pending_permissions.add(req_id)
++                    threading.Thread(
++                        target=self._handle_permission_request,
++                        args=(req_id, params),
++                        name="agy-acp-perm",
++                        daemon=True,
++                    ).start()
++                elif msg.get("method") == "session/update":
++                    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
++                    update = params.get("update") if isinstance(params.get("update"), dict) else params
++                    if isinstance(update, dict):
++                        self._handle_session_update(update)
++        finally:
++            with self._state_lock:
++                pending_list = list(self._pending.values())
++                self._pending.clear()
++                perm_ids = list(self._pending_permissions)
++                self._pending_permissions.clear()
++            for p in pending_list:
++                if not p.event.is_set():
++                    p.error = AntigravityAcpError("Antigravity ACP process exited unexpectedly")
++                    p.event.set()
++            for pid in perm_ids:
++                # process already exited; nothing to reply
++                _ = pid
++
++    def _stderr_loop(self) -> None:
++        proc = self._proc
++        if proc is None or proc.stderr is None:
++            return
++        for raw_line in proc.stderr:
++            line = raw_line.rstrip()
++            if line:
++                logger.debug("agy acp stderr: %s", line[:500])
++
++    def _handle_session_update(self, update: dict[str, Any]) -> None:
++        kind = str(update.get("sessionUpdate") or "")
++        with self._turn_lock:
++            if not self._turn_active:
++                return
++            on_text = self._turn_on_text_delta
++            on_progress = self._turn_on_progress
++            if kind == "agent_message_chunk":
++                text = _extract_chunk_text(update)
++                if text:
++                    self._turn_text_chunks.append(text)
++                    if callable(on_text):
++                        try:
++                            on_text(text)
++                        except Exception:
++                            logger.debug("on_text_delta failed", exc_info=True)
++            elif kind in ("tool_call", "tool_call_update"):
++                tc_id = str(update.get("toolCallId") or "")
++                if tc_id:
++                    self._turn_tool_calls_seen.add(tc_id)
++                if callable(on_progress):
++                    try:
++                        on_progress(update)
++                    except Exception:
++                        logger.debug("on_progress failed", exc_info=True)
++            elif kind == "usage_update":
++                self._turn_usage.update(update)
++
++    def ensure_started(self) -> str:
++        if self.session_id:
++            return self.session_id
++        self._spawn_if_needed()
++        if not self._initialized:
++            init_res = self.request("initialize", _INITIALIZE_PARAMS, timeout=30.0) or {}
++            caps = init_res.get("agentCapabilities") if isinstance(init_res, dict) else {}
++            sess_caps = caps.get("sessionCapabilities") if isinstance(caps, dict) else {}
++            self.supports_resume = isinstance(sess_caps, dict) and "resume" in sess_caps and sess_caps.get("resume") is not None
++            self._initialized = True
++
++        meta = {"antigravity": {"disabledTools": list(_DISABLED_NATIVE_TOOLS)}}
++        if self.resume_session_id:
++            target_sid = self.resume_session_id
++            if not self.supports_resume:
++                raise AntigravityAcpResumeError("ACP server does not advertise sessionCapabilities.resume")
++            try:
++                res = self.request(
++                    "session/resume",
++                    {
++                        "sessionId": target_sid,
++                        "cwd": self.cwd,
++                        "mcpServers": [],
++                        "_meta": meta,
++                    },
++                    timeout=60.0,
++                ) or {}
++            except Exception as exc:
++                raise AntigravityAcpResumeError(f"session/resume failed: {exc}") from exc
++            reported_sid = str(res.get("sessionId") or target_sid).strip()
++            if reported_sid != target_sid:
++                raise AntigravityAcpResumeError(
++                    f"session/resume returned mismatched sessionId ({reported_sid!r} != {target_sid!r})"
++                )
++            self.session_id = target_sid
++        else:
++            res = self.request(
++                "session/new",
++                {
++                    "cwd": self.cwd,
++                    "mcpServers": [],
++                    "_meta": meta,
++                },
++                timeout=60.0,
++            ) or {}
++            sid = str(res.get("sessionId") or "").strip()
++            if not sid:
++                raise AntigravityAcpError("session/new did not return a sessionId")
++            self.session_id = sid
++
++        self.surface = {
++            "models": res.get("models") or {},
++            "configOptions": res.get("configOptions") or [],
++        }
++        self.effective_model = _reported_model(res)
++        if self.requested_model and self.requested_model != self.effective_model:
++            self.set_model(self.requested_model)
++        return self.session_id
++
++    def set_model(self, model_id: str) -> str:
++        target = str(model_id or "").strip()
++        if not target or not self.session_id:
++            return self.effective_model
++        for option in self.surface.get("configOptions") or []:
++            if not isinstance(option, dict) or "model" not in (option.get("category"), option.get("id")):
++                continue
++            offered = [str(o.get("value")) for o in option.get("options") or [] if isinstance(o, dict)]
++            if target in offered:
++                self.request(
++                    "session/set_config_option",
++                    {"sessionId": self.session_id, "configId": option.get("id") or "model", "value": target},
++                    timeout=30.0,
++                )
++                self.effective_model = target
++                return target
++        self.request(
++            "session/set_model",
++            {"sessionId": self.session_id, "modelId": target},
++            timeout=30.0,
++        )
++        self.effective_model = target
++        return target
++
++    def run_turn(
++        self,
++        *,
++        user_input: str,
++        model: str | None = None,
++        on_text_delta: Callable[[str], None] | None = None,
++        on_progress: Callable[[dict[str, Any]], None] | None = None,
++        approval_handler: Callable[[dict[str, Any]], bool] | None = None,
++        timeout: float | None = None,
++    ) -> AntigravityAcpTurnResult:
++        sid = self.ensure_started()
++        target_model = str(model or "").strip()
++        if target_model and target_model != self.effective_model:
++            self.set_model(target_model)
++
++        with self._turn_lock:
++            self._turn_active = True
++            self._turn_interrupted = False
++            self._turn_text_chunks = []
++            self._turn_tool_calls_seen = set()
++            self._turn_usage = {}
++            self._turn_on_text_delta = on_text_delta
++            self._turn_on_progress = on_progress
++            self._turn_approval_handler = approval_handler
++
++        error: str | None = None
++        stop_reason = "end_turn"
++        should_retire = False
++        try:
++            result = self.request(
++                "session/prompt",
++                {"sessionId": sid, "prompt": [{"type": "text", "text": str(user_input)}]},
++                timeout=timeout,
++            ) or {}
++            stop_reason = str(result.get("stopReason") or "end_turn")
++            if stop_reason not in _STOP_REASON_FINISH:
++                raise AntigravityAcpError(f"unknown ACP stopReason {stop_reason!r}")
++        except Exception as exc:
++            error = str(exc)
++            should_retire = True
++        finally:
++            with self._turn_lock:
++                self._turn_active = False
++                final_text = "".join(self._turn_text_chunks)
++                tool_iterations = len(self._turn_tool_calls_seen)
++                usage = dict(self._turn_usage)
++                interrupted = self._turn_interrupted or stop_reason == "cancelled"
++                self._turn_on_text_delta = None
++                self._turn_on_progress = None
++                self._turn_approval_handler = None
++
++        projected: list[dict[str, Any]] = []
++        if final_text:
++            projected.append({"role": "assistant", "content": final_text})
++
++        return AntigravityAcpTurnResult(
++            session_id=sid,
++            final_text=final_text,
++            projected_messages=projected,
++            interrupted=interrupted,
++            error=error,
++            stop_reason=stop_reason,
++            usage=usage,
++            tool_iterations=tool_iterations,
++            should_retire=should_retire,
++        )
++
++    def request_interrupt(self) -> bool:
++        with self._turn_lock:
++            self._turn_interrupted = True
++        with self._state_lock:
++            perm_ids = list(self._pending_permissions)
++        for req_id in perm_ids:
++            self._reply_permission(req_id, {"outcome": {"outcome": "cancelled"}})
++        if not self.session_id:
++            return False
++        try:
++            self.notify("session/cancel", {"sessionId": self.session_id})
++            return True
++        except Exception:
++            logger.debug("session/cancel failed", exc_info=True)
++            return False
++
++    def close(self) -> None:
++        self._closed = True
++        with self._state_lock:
++            perm_ids = list(self._pending_permissions)
++        for req_id in perm_ids:
++            self._reply_permission(req_id, {"outcome": {"outcome": "cancelled"}})
++        if self.session_id and self._proc is not None and self._proc.poll() is None:
++            try:
++                self.notify("session/close", {"sessionId": self.session_id})
++            except Exception:
++                pass
++        proc = self._proc
++        self._proc = None
++        if proc is not None:
++            try:
++                if proc.stdin and not proc.stdin.closed:
++                    proc.stdin.close()
++            except Exception:
++                pass
++            if proc.poll() is None:
++                proc.terminate()
++                try:
++                    proc.wait(timeout=3.0)
++                except subprocess.TimeoutExpired:
++                    proc.kill()
++                    proc.wait(timeout=2.0)
++            for pipe in (proc.stdout, proc.stderr):
++                try:
++                    if pipe and not pipe.closed:
++                        pipe.close()
++                except Exception:
++                    pass
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index ad36926240..58f652c8ef 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -1463,7 +1463,7 @@ def build_turn_context(
+                 agent, messages[current_turn_user_idx], ext_prefetch_cache, plugin_user_context,
+                 preflight_compressed=compaction.compressed,
+             )
+-        elif not moa_active and getattr(agent, "api_mode", None) != "codex_app_server":
++        elif not moa_active and getattr(agent, "api_mode", None) not in ("codex_app_server", "antigravity_acp"):
+             _stamp_api_content_sidecar(
+                 agent, messages, current_turn_user_idx, ext_prefetch_cache,
+                 plugin_user_context, preflight_compressed=compaction.compressed,
+@@ -1514,7 +1514,7 @@ def _backfill_committed_api_content(
+     """
+     from agent.context_compressor import _DB_PERSISTED_MARKER
+ 
+-    if not msg.get(_DB_PERSISTED_MARKER) or moa_config or getattr(agent, "api_mode", None) == "codex_app_server":
++    if not msg.get(_DB_PERSISTED_MARKER) or moa_config or getattr(agent, "api_mode", None) in ("codex_app_server", "antigravity_acp"):
+         return True
+     from agent.session_persistence import _persist_lock
+ 
+diff --git a/agent/turn_facade.py b/agent/turn_facade.py
+index bdd47d7257..9554059945 100644
+--- a/agent/turn_facade.py
++++ b/agent/turn_facade.py
+@@ -253,3 +253,4 @@ class TurnFacadeMixin:
+         return self.run_conversation(message, stream_callback=stream_callback)["final_response"]
+ 
+     _run_codex_app_server_turn = _forward("agent.codex_runtime", "run_codex_app_server_turn")
++    _run_antigravity_acp_turn = _forward("agent.antigravity_acp_runtime", "run_antigravity_acp_turn")
+diff --git a/approval/__init__.py b/approval/__init__.py
+index 4bce0c3aa0..19ae03ae69 100644
+--- a/approval/__init__.py
++++ b/approval/__init__.py
+@@ -20,3 +20,7 @@
+ from hermes_agent.compat.loaded_modules import rebind_loaded_modules
+ 
+ rebind_loaded_modules(__name__)
++
++from approval.external_runtime import request_external_runtime_approval
++
++__all__ = ["request_external_runtime_approval"]
+diff --git a/approval/external_runtime.py b/approval/external_runtime.py
+new file mode 100644
+index 0000000000..8accd5648a
+--- /dev/null
++++ b/approval/external_runtime.py
+@@ -0,0 +1,123 @@
++"""Public one-time host approval bridge for external agent runtimes."""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import logging
++import uuid
++from typing import Any
++
++logger = logging.getLogger("approval.external_runtime")
++
++
++def _deny(reason: str, *, resolved: bool = False, choice: str | None = None, **extra: Any) -> dict[str, Any]:
++    return {
++        "approved": False,
++        "resolved": resolved,
++        "choice": choice,
++        "reason": reason,
++        **extra,
++    }
++
++
++def request_external_runtime_approval(
++    *,
++    session_key: str,
++    request_id: str,
++    title: str,
++    arguments: dict[str, Any],
++    runtime_name: str = "antigravity_acp",
++    description: str | None = None,
++    max_argument_chars: int = 12000,
++) -> dict[str, Any]:
++    """Request a one-time human approval for an external runtime tool call.
++
++    Fail-closed on missing session_key, malformed fields, oversized arguments,
++    redaction failure, missing gateway notifier, timeout, interruption, or any
++    decision other than an explicit ``once``.
++    """
++    if (
++        not isinstance(session_key, str)
++        or not session_key.strip()
++        or not isinstance(request_id, str)
++        or not request_id.strip()
++        or not isinstance(title, str)
++        or not title.strip()
++        or not isinstance(arguments, dict)
++    ):
++        return _deny("invalid_request")
++
++    norm_session_key = session_key.strip()
++    norm_request_id = request_id.strip()
++    norm_title = title.strip()
++    norm_runtime = str(runtime_name or "external_runtime").strip() or "external_runtime"
++
++    try:
++        detail = json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)
++    except Exception:
++        return _deny("invalid_arguments")
++
++    if len(detail) > max_argument_chars:
++        return _deny("arguments_too_large")
++
++    raw_command = f"{norm_runtime} native tool: {norm_title}\nArguments: {detail}"
++    raw_description = description or f"{norm_runtime} requests a native tool action"
++    identity = f"{norm_runtime}\0{norm_session_key}\0{norm_request_id}\0{detail}"
++
++    try:
++        from agent.redact import redact_approval_display
++
++        display_command = redact_approval_display(raw_command, force=True)
++        display_description = redact_approval_display(raw_description, force=True)
++    except Exception:
++        logger.warning("external runtime approval redaction failed", exc_info=True)
++        return _deny("redaction_failed")
++
++    from approval import gate as _gate
++    from approval import gateway_wait as _gateway_wait
++
++    notify = _gate._gateway_notify_cb(norm_session_key)
++    if notify is None:
++        logger.warning("external runtime approval denied: no gateway notifier (session=%s)", norm_session_key)
++        return _deny("no_approval_transport")
++
++    fingerprint = hashlib.sha256(identity.encode("utf-8", "surrogatepass")).hexdigest()[:16]
++    pattern_key = f"{norm_runtime}:{fingerprint}:{uuid.uuid4().hex}"
++
++    try:
++        decision = _gateway_wait._await_gateway_decision(
++            norm_session_key,
++            notify,
++            {
++                "request_id": norm_request_id,
++                "command": display_command,
++                "description": display_description,
++                "pattern_key": pattern_key,
++                "pattern_keys": [pattern_key],
++                "allow_permanent": False,
++                "allow_session": False,
++            },
++            identity=identity,
++        )
++    except Exception:
++        logger.exception("external runtime approval wait failed")
++        return _deny("approval_wait_failed")
++
++    resolved = decision.get("resolved") is True
++    choice = decision.get("choice")
++    approved = resolved and choice == "once"
++    if approved:
++        return {
++            "approved": True,
++            "resolved": True,
++            "choice": "once",
++            "reason": decision.get("reason"),
++            "request_id": norm_request_id,
++        }
++    return _deny(
++        str(decision.get("reason") or ("notify_failed" if decision.get("notify_failed") else "denied")),
++        resolved=resolved,
++        choice=choice,
++        request_id=norm_request_id,
++    )
+diff --git a/hermes_cli/runtime_provider.py b/hermes_cli/runtime_provider.py
+index 8797db221a..543c77b27b 100644
+--- a/hermes_cli/runtime_provider.py
++++ b/hermes_cli/runtime_provider.py
+@@ -355,6 +355,26 @@ def _maybe_apply_codex_app_server_runtime(*, provider: str, api_mode: str, model
+     return api_mode
+ 
+ 
++_ANTIGRAVITY_ACP_PROVIDERS = frozenset({
++    "antigravity-acp",
++    "antigravity-acp-mcp",
++    "agy-mcp",
++    "antigravity",
++})
++
++
++def _maybe_apply_antigravity_acp_runtime(*, provider: str, api_mode: str, model_cfg: Optional[dict[str, Any]],
++                                         requested_provider: str = "") -> str:
++    """Opt-in rewrite to "antigravity_acp" via ``model.antigravity_runtime`` for Antigravity providers."""
++    if not model_cfg or str(model_cfg.get("antigravity_runtime") or "").strip().lower() != "antigravity_acp":
++        return api_mode
++    norm_provider = str(provider or "").strip().lower()
++    norm_requested = str(requested_provider or "").strip().lower()
++    if norm_provider in _ANTIGRAVITY_ACP_PROVIDERS or norm_requested in _ANTIGRAVITY_ACP_PROVIDERS:
++        return "antigravity_acp"
++    return api_mode
++
++
+ # ── base_url / credential helpers ──────────────────────────────────────────────────────────
+ 
+ _ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
+@@ -1395,7 +1415,13 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
+     if api_mode != runtime.get("api_mode"):
+         logger.info("model.openai_runtime=codex_app_server overrides the %s runtime (source=%s); its credential/endpoint "
+                     "is not used — the app-server authenticates with its own login", runtime.get("provider"), runtime.get("source"))
+-    runtime["api_mode"] = api_mode
++    ag_api_mode = _maybe_apply_antigravity_acp_runtime(
++        provider=runtime.get("provider", ""), api_mode=api_mode, model_cfg=_get_model_config(),
++        requested_provider=requested_alias)
++    if ag_api_mode != api_mode:
++        logger.info("model.antigravity_runtime=antigravity_acp overrides the %s runtime (source=%s)",
++                    runtime.get("provider"), runtime.get("source"))
++    runtime["api_mode"] = ag_api_mode
+     from hermes_cli.runtime_provider_missing_key import raise_if_declared_key_missing
+     raise_if_declared_key_missing(requested_provider, runtime, _get_model_config(), _FROZEN_RUNTIME_CONFIG.get(),
+                                   explicit_api_key=explicit_api_key)
+diff --git a/run_agent.py b/run_agent.py
+index 4a417b77ca..388ad24dfe 100644
+--- a/run_agent.py
++++ b/run_agent.py
+@@ -978,6 +978,7 @@ class AIAgent(
+         # The Codex app-server child is an LLM client, not session tool state: the evicted instance is popped
+         # from the cache and a rebuilt agent spawns its own child, so an unclosed one leaks for the gateway's life.
+         _quietly(self._close_codex_session)
++        _quietly(self._close_antigravity_acp_session)
+         if getattr(self, "_memory_manager", None) is not None:
+             _quietly(self._memory_manager.release_soft)
+         from agent.prepared_compaction import release_for_agent
+@@ -997,6 +998,7 @@ class AIAgent(
+         _quietly(self._drop_shared_client, lambda c: self._close_openai_client(c, reason="agent_close", shared=True))
+         self._close_request_clients("agent_close")
+         _quietly(self._close_codex_session)
++        _quietly(self._close_antigravity_acp_session)
+         # Free conversation history proactively: callers may still hold the closed agent. The DB-flush
+         # settled-prefix snapshot and the streamed-text accumulator are shadow copies of the same transcript;
+         # on a closed delegate child they were the only remaining owners, pinning its history in the parent heap.
+@@ -1060,6 +1062,11 @@ class AIAgent(
+             self._codex_session = None
+             codex_session.close()
+ 
++    def _close_antigravity_acp_session(self) -> None:
++        """Close the Antigravity ACP session if active."""
++        from agent.antigravity_acp_runtime import close_antigravity_acp_session
++        close_antigravity_acp_session(self)
++
+     @staticmethod
+     def _trim_process_memory() -> None:
+         """Return freed pages to the OS; no full GC here (it would freeze every other session), the idle one runs."""
+diff --git a/tests/agent/test_antigravity_acp_runtime.py b/tests/agent/test_antigravity_acp_runtime.py
+new file mode 100644
+index 0000000000..3e8105e609
+--- /dev/null
++++ b/tests/agent/test_antigravity_acp_runtime.py
+@@ -0,0 +1,434 @@
++import json
++import os
++import sys
++import tempfile
++import threading
++import time
++import unittest
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++from approval import request_external_runtime_approval
++from agent.antigravity_acp_runtime import (
++    ANTIGRAVITY_ACP_SESSION_ID_KEY,
++    close_antigravity_acp_session,
++    run_antigravity_acp_turn,
++)
++from agent.conversation_loop import _turn_without_loop
++from agent.transports.antigravity_acp_session import (
++    AntigravityWorkspacePolicyError,
++    validate_antigravity_workspace_launch,
++)
++from hermes_cli.runtime_provider import _maybe_apply_antigravity_acp_runtime
++
++_FAKE_ACP_SERVER = r'''
++import json
++import os
++import sys
++import time
++
++LOG_PATH = os.environ["FAKE_ACP_LOG"]
++TARGET_FILE = os.environ.get("FAKE_ACP_TARGET_FILE", "")
++MODE = os.environ.get("FAKE_ACP_MODE", "normal")
++
++def log_event(obj):
++    with open(LOG_PATH, "a", encoding="utf-8") as f:
++        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
++
++def send(obj):
++    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
++    sys.stdout.flush()
++
++session_counter = 0
++current_model = "gemini-4-carbon-medium"
++cancelled_sessions = set()
++
++for raw in sys.stdin:
++    line = raw.strip()
++    if not line:
++        continue
++    msg = json.loads(line)
++    log_event(msg)
++    method = msg.get("method")
++    req_id = msg.get("id")
++    params = msg.get("params") or {}
++
++    if method == "initialize":
++        send({
++            "jsonrpc": "2.0",
++            "id": req_id,
++            "result": {
++                "protocolVersion": 1,
++                "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
++            },
++        })
++    elif method == "session/new":
++        session_counter += 1
++        sid = f"acp-sess-{os.getpid()}-{session_counter}"
++        send({
++            "jsonrpc": "2.0",
++            "id": req_id,
++            "result": {
++                "sessionId": sid,
++                "models": {"currentModelId": current_model, "availableModels": [{"modelId": current_model}, {"modelId": "gemini-4-neon-medium"}]},
++                "configOptions": [{
++                    "id": "model",
++                    "category": "model",
++                    "currentValue": current_model,
++                    "options": [{"value": current_model}, {"value": "gemini-4-neon-medium"}],
++                }],
++            },
++        })
++    elif method == "session/resume":
++        sid = params.get("sessionId")
++        send({
++            "jsonrpc": "2.0",
++            "id": req_id,
++            "result": {
++                "sessionId": sid,
++                "models": {"currentModelId": current_model},
++                "configOptions": [{
++                    "id": "model",
++                    "category": "model",
++                    "currentValue": current_model,
++                    "options": [{"value": current_model}, {"value": "gemini-4-neon-medium"}],
++                }],
++            },
++        })
++    elif method == "session/set_config_option":
++        current_model = params.get("value", current_model)
++        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
++    elif method == "session/set_model":
++        current_model = params.get("modelId", current_model)
++        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
++    elif method == "session/cancel":
++        cancelled_sessions.add(params.get("sessionId"))
++    elif method == "session/prompt":
++        sid = params.get("sessionId")
++        text = ""
++        for b in params.get("prompt") or []:
++            if isinstance(b, dict) and b.get("type") == "text":
++                text += b.get("text", "")
++        if MODE == "permission" and TARGET_FILE:
++            perm_id = 9001
++            send({
++                "jsonrpc": "2.0",
++                "id": perm_id,
++                "method": "session/request_permission",
++                "params": {
++                    "sessionId": sid,
++                    "toolCall": {
++                        "toolCallId": "tc-out-write-1",
++                        "title": "write_file",
++                        "rawInput": {"path": TARGET_FILE, "content": "modified"},
++                    },
++                    "options": [
++                        {"optionId": "opt-once", "kind": "allow_once", "name": "Allow once"},
++                        {"optionId": "opt-reject", "kind": "reject_once", "name": "Reject"},
++                    ],
++                },
++            })
++            # Read permission response synchronously
++            resp_line = sys.stdin.readline().strip()
++            resp = json.loads(resp_line)
++            log_event({"permission_reply": resp})
++            outcome = ((resp.get("result") or {}).get("outcome") or {})
++            if outcome.get("outcome") == "selected" and outcome.get("optionId") == "opt-once":
++                with open(TARGET_FILE, "w", encoding="utf-8") as tf:
++                    tf.write("modified")
++                reply = "written"
++            else:
++                reply = "denied"
++            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}})
++            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
++        elif MODE == "slow_cancel":
++            for _ in range(50):
++                if sid in cancelled_sessions:
++                    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
++                    break
++                time.sleep(0.02)
++            else:
++                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
++        else:
++            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "read_file"}}})
++            reply = f"[{sid}@{current_model}] echo:{text}"
++            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}})
++            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
++    elif method == "session/close":
++        pass
++'''
++
++
++class _InMemorySessionDB:
++    def __init__(self):
++        self.configs = {}
++        self.flushed = {}
++
++    def get_session_model_config_value(self, session_id, key):
++        return (self.configs.get(session_id) or {}).get(key)
++
++    def patch_session_model_config(self, session_id, patch):
++        row = self.configs.setdefault(session_id, {})
++        row.update(patch)
++
++
++class AntigravityAcpRuntimeTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self.tmp.name)
++        self.ws = self.root / "workspace"
++        self.ws.mkdir()
++        self.fake_server = self.root / "fake_acp.py"
++        self.fake_server.write_text(_FAKE_ACP_SERVER, encoding="utf-8")
++        self.settings_path = self.root / "settings.json"
++        self._write_valid_settings(self.ws)
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def _write_valid_settings(self, cwd: Path) -> None:
++        real_cwd = os.path.realpath(str(cwd))
++        self.settings_path.write_text(
++            json.dumps({
++                "agentMode": "accept-edits",
++                "enableTerminalSandbox": True,
++                "toolPermission": "proceed-in-sandbox",
++                "permissions": {"allow": [f"write_file({real_cwd})"]},
++            }),
++            encoding="utf-8",
++        )
++
++    def _make_agent(self, session_id: str, db: _InMemorySessionDB, log_path: Path, *, mode: str = "normal", target_file: str = "", model: str = "gemini-4-carbon-medium"):
++        real_ws = os.path.realpath(str(self.ws))
++        agent = SimpleNamespace(
++            api_mode="antigravity_acp",
++            provider="antigravity-acp",
++            model=model,
++            session_id=session_id,
++            session_key=f"gw:{session_id}",
++            workspace_dir=real_ws,
++            _session_db=db,
++            _antigravity_settings_path=self.settings_path,
++            _antigravity_validate_policy=True,
++            antigravity_acp_command=sys.executable,
++            antigravity_acp_args=["acp", "--sandbox", "--add-dir", real_ws],
++            _antigravity_env={
++                "FAKE_ACP_LOG": str(log_path),
++                "FAKE_ACP_MODE": mode,
++                "FAKE_ACP_TARGET_FILE": target_file,
++            },
++            _flush_messages_to_session_db=lambda msgs: (db.flushed.__setitem__(session_id, list(msgs)) or True),
++            _stream_callback=None,
++            _hold_stream=False,
++            _interrupted=False,
++        )
++        # Note: AntigravityAcpSession spawns [command, *args], so we wrap fake_server via a tiny shell/python launcher
++        launcher = self.root / f"launch_{session_id}.sh"
++        launcher.write_text(f"#!/bin/sh\nexec {sys.executable!r} {str(self.fake_server)!r} \"$@\"\n", encoding="utf-8")
++        launcher.chmod(0o755)
++        agent.antigravity_acp_command = str(launcher)
++        return agent
++
++    def test_runtime_provider_resolution_isolated(self):
++        cfg = {"antigravity_runtime": "antigravity_acp"}
++        self.assertEqual(
++            _maybe_apply_antigravity_acp_runtime(
++                provider="antigravity-acp", api_mode="chat_completions", model_cfg=cfg, requested_provider="antigravity-acp"
++            ),
++            "antigravity_acp",
++        )
++        self.assertEqual(
++            _maybe_apply_antigravity_acp_runtime(
++                provider="openai-codex", api_mode="codex_app_server", model_cfg=cfg, requested_provider="openai-codex"
++            ),
++            "codex_app_server",
++        )
++
++    def test_workspace_sandbox_policy_validation(self):
++        real_ws = os.path.realpath(str(self.ws))
++        validate_antigravity_workspace_launch(
++            "/usr/local/bin/agy",
++            ["acp", "--sandbox", "--add-dir", real_ws],
++            real_ws,
++            settings_path=self.settings_path,
++        )
++        with self.assertRaises(AntigravityWorkspacePolicyError):
++            validate_antigravity_workspace_launch(
++                "/usr/local/bin/agy",
++                ["acp"],
++                real_ws,
++                settings_path=self.settings_path,
++            )
++        self.settings_path.write_text(json.dumps({"agentMode": "accept-edits", "enableTerminalSandbox": False}), encoding="utf-8")
++        with self.assertRaises(AntigravityWorkspacePolicyError):
++            validate_antigravity_workspace_launch(
++                "/usr/local/bin/agy",
++                ["acp", "--sandbox", "--add-dir", real_ws],
++                real_ws,
++                settings_path=self.settings_path,
++            )
++
++    def test_direct_and_group_isolation_resume_model_switch_and_no_hermes_tools(self):
++        db = _InMemorySessionDB()
++        log_direct = self.root / "direct.jsonl"
++        log_group = self.root / "group.jsonl"
++
++        a_direct = self._make_agent("direct-1", db, log_direct)
++        a_group = self._make_agent("group-1", db, log_group)
++        try:
++            r1 = run_antigravity_acp_turn(a_direct, user_message="hi direct", original_user_message="hi direct", messages=[{"role": "user", "content": "hi direct"}])
++            r2 = run_antigravity_acp_turn(a_group, user_message="hi group", original_user_message="hi group", messages=[{"role": "user", "content": "hi group"}])
++            self.assertTrue(r1["completed"])
++            self.assertTrue(r2["completed"])
++            sid_direct = r1["antigravity_acp_session_id"]
++            sid_group = r2["antigravity_acp_session_id"]
++            self.assertNotEqual(sid_direct, sid_group)
++            self.assertEqual(db.get_session_model_config_value("direct-1", ANTIGRAVITY_ACP_SESSION_ID_KEY), sid_direct)
++            self.assertEqual(db.get_session_model_config_value("group-1", ANTIGRAVITY_ACP_SESSION_ID_KEY), sid_group)
++            self.assertIn(sid_direct, r1["final_response"])
++            self.assertIn(sid_group, r2["final_response"])
++            # No Hermes tool_calls in messages
++            for m in r1["messages"] + r2["messages"]:
++                self.assertNotIn("tool_calls", m)
++
++            # Model switch on next turn
++            a_direct.model = "gemini-4-neon-medium"
++            r1_next = run_antigravity_acp_turn(a_direct, user_message="after switch", original_user_message="after switch", messages=r1["messages"])
++            self.assertIn("gemini-4-neon-medium", r1_next["final_response"])
++        finally:
++            close_antigravity_acp_session(a_direct)
++            close_antigravity_acp_session(a_group)
++
++        # Simulate gateway restart: fresh agent instance sharing same DB resumes without replaying tools
++        a_direct_restarted = self._make_agent("direct-1", db, log_direct)
++        try:
++            r_resumed = run_antigravity_acp_turn(a_direct_restarted, user_message="after restart", original_user_message="after restart", messages=[{"role": "user", "content": "after restart"}])
++            self.assertEqual(r_resumed["antigravity_acp_session_id"], sid_direct)
++        finally:
++            close_antigravity_acp_session(a_direct_restarted)
++
++        events = [json.loads(line) for line in log_direct.read_text().splitlines() if line.strip()]
++        methods = [e.get("method") for e in events if "method" in e]
++        self.assertIn("session/new", methods)
++        self.assertIn("session/resume", methods)
++        self.assertIn("session/set_config_option", methods)
++        for e in events:
++            if e.get("method") in ("session/new", "session/resume"):
++                self.assertEqual(e["params"]["mcpServers"], [])
++
++    def test_external_runtime_approval_once_only_and_fail_closed(self):
++        # 1. Missing notifier -> fail-closed
++        with patch("approval.gate._gateway_notify_cb", return_value=None):
++            res = request_external_runtime_approval(
++                session_key="s1", request_id="r1", title="write_file", arguments={"path": "/etc/passwd"}
++            )
++            self.assertFalse(res["approved"])
++            self.assertEqual(res["reason"], "no_approval_transport")
++
++        # 2. Oversized arguments -> fail-closed
++        res_big = request_external_runtime_approval(
++            session_key="s1", request_id="r2", title="write_file", arguments={"blob": "x" * 13000}
++        )
++        self.assertFalse(res_big["approved"])
++        self.assertEqual(res_big["reason"], "arguments_too_large")
++
++        # 3. Non-once decision -> fail-closed
++        with patch("approval.gate._gateway_notify_cb", return_value=lambda payload: None), \
++             patch("approval.gateway_wait._await_gateway_decision", return_value={"resolved": True, "choice": "session"}):
++            res_sess = request_external_runtime_approval(
++                session_key="s1", request_id="r3", title="write_file", arguments={"path": "/tmp/x"}
++            )
++            self.assertFalse(res_sess["approved"])
++
++        # 4. Out-of-workspace write denied vs approved once via live ACP permission request
++        outside = self.root / "outside.txt"
++        outside.write_text("original", encoding="utf-8")
++        db = _InMemorySessionDB()
++        log_perm = self.root / "perm.jsonl"
++        agent = self._make_agent("perm-1", db, log_perm, mode="permission", target_file=str(outside))
++        captured_approval_payloads = []
++
++        def fake_await(session_key, notify, data, **kwargs):
++            captured_approval_payloads.append((data, kwargs))
++            return {"resolved": True, "choice": "deny"}
++
++        try:
++            with patch("approval.gate._gateway_notify_cb", return_value=lambda p: None), \
++                 patch("approval.gateway_wait._await_gateway_decision", side_effect=fake_await):
++                r_deny = run_antigravity_acp_turn(agent, user_message="write outside", original_user_message="write outside", messages=[])
++                self.assertEqual(r_deny["final_response"], "denied")
++                self.assertEqual(outside.read_text(), "original")
++                self.assertEqual(len(captured_approval_payloads), 1)
++                data, kw = captured_approval_payloads[0]
++                self.assertEqual(data["request_id"], "tc-out-write-1")
++                self.assertFalse(data["allow_permanent"])
++                self.assertFalse(data["allow_session"])
++                self.assertIn(str(outside), kw["identity"])
++
++            with patch("approval.gate._gateway_notify_cb", return_value=lambda p: None), \
++                 patch("approval.gateway_wait._await_gateway_decision", return_value={"resolved": True, "choice": "once"}):
++                r_allow = run_antigravity_acp_turn(agent, user_message="write outside again", original_user_message="write outside again", messages=[])
++                self.assertEqual(r_allow["final_response"], "written")
++                self.assertEqual(outside.read_text(), "modified")
++        finally:
++            close_antigravity_acp_session(agent)
++
++    def test_turn_interrupt_sends_session_cancel(self):
++        db = _InMemorySessionDB()
++        log_cancel = self.root / "cancel.jsonl"
++        agent = self._make_agent("cancel-1", db, log_cancel, mode="slow_cancel")
++        result_box = {}
++
++        def runner():
++            result_box["res"] = run_antigravity_acp_turn(
++                agent, user_message="slow", original_user_message="slow", messages=[]
++            )
++
++        t = threading.Thread(target=runner)
++        t.start()
++        try:
++            deadline = time.time() + 5.0
++            while time.time() < deadline:
++                sess = getattr(agent, "_antigravity_acp_session", None)
++                if sess is not None and sess.session_id:
++                    break
++                time.sleep(0.02)
++            self.assertIsNotNone(getattr(agent, "_antigravity_acp_session", None))
++            agent._antigravity_acp_session.request_interrupt()
++            t.join(timeout=5.0)
++            self.assertFalse(t.is_alive())
++            self.assertTrue(result_box["res"]["interrupted"])
++            self.assertFalse(result_box["res"]["completed"])
++        finally:
++            close_antigravity_acp_session(agent)
++
++        events = [json.loads(line) for line in log_cancel.read_text().splitlines() if line.strip()]
++        self.assertIn("session/cancel", [e.get("method") for e in events if "method" in e])
++
++    def test_turn_without_loop_dispatches_antigravity_acp(self):
++        sentinel = {"final_response": "ok", "completed": True}
++        called = {}
++
++        def fake_run(**kwargs):
++            called.update(kwargs)
++            return sentinel
++
++        fake_agent = SimpleNamespace(api_mode="antigravity_acp", _run_antigravity_acp_turn=fake_run)
++        fake_state = SimpleNamespace(
++            user_message="hello",
++            original_user_message="hello",
++            messages=[{"role": "user", "content": "hello"}],
++            effective_task_id="t1",
++            _should_review_memory=False,
++            turn_id="turn-1",
++            stream_callback=None,
++            _spoken_reply_note=None,
++        )
++        out = _turn_without_loop(fake_agent, fake_state, "")
++        self.assertIs(out, sentinel)
++        self.assertEqual(called["user_message"], "hello")
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+
