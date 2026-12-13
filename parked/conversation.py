@@ -1420,18 +1420,21 @@ class Conversation:
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
                  fence: str | None = None, max_sessions_per_conn: int | None = None,
                  env_source: Mapping[str, str] | None = None,
+                 permission_mode: str = "ask",
                  resume_store_path: Path | None = None,
                  resume_scope: str = ""):
         self.key = key
         self._env_source = dict(env_source) if env_source is not None else None
         env = self._env_source if self._env_source is not None else os.environ
         self.native_tools = str(env.get("HERMES_ANTIGRAVITY_NATIVE_TOOLS", "")).lower() in ("1", "true", "yes")
+        self.native_permission_mode = permission_mode
         if self.native_tools:
             native_root = str(env.get("HERMES_ANTIGRAVITY_NATIVE_CWD", "")).strip()
             if not native_root or not os.path.isabs(native_root) or not os.path.isdir(native_root):
                 raise ValueError("native Antigravity requires an existing absolute HERMES_ANTIGRAVITY_NATIVE_CWD")
             cwd = os.path.realpath(native_root)
-            _require_native_hook(cwd)
+            if self.native_permission_mode != "workspace":
+                _require_native_hook(cwd)
         self._resume_store_path = resume_store_path
         self._resume_scope = str(resume_scope or "").strip()
         self._ckpt_persisted = False
@@ -1559,7 +1562,7 @@ class Conversation:
         (e.g. every lane quarantined), exhausted budget or deadline — surfaces
         to Hermes unchanged.
         """
-        if self.native_tools:
+        if self.native_tools and self.native_permission_mode != "workspace":
             _require_native_hook(self.cwd)
         max_failovers = self.max_failovers
         retries = max_failovers
@@ -2766,6 +2769,7 @@ class Registry:
     def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
                  max_idle_warm: int | None = None, max_failovers: int | None = None,
                  env_source: Mapping[str, str] | None = None,
+                 permission_mode: str = "ask",
                  resume_store_path: Path | None = None,
                  resume_scope: str = ""):
         self._spawn = spawn
@@ -2773,6 +2777,7 @@ class Registry:
         self._max_idle_warm = max_idle_warm
         self._max_failovers = max_failovers
         self._env_source = dict(env_source) if env_source is not None else None
+        self._permission_mode = permission_mode
         self._resume_store_path = resume_store_path
         self._resume_scope = str(resume_scope or "").strip()
         self._lock = threading.Lock()
@@ -2787,7 +2792,8 @@ class Registry:
 
     def get(self, key: str) -> Conversation:
         if not key:
-            return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
+            return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers,
+                                env_source=self._env_source, permission_mode=self._permission_mode)
         now = time.monotonic()
         ttl, cap = self._limits()
         with self._lock:
@@ -2808,6 +2814,7 @@ class Registry:
                 # the rendered replay prefix stays byte-identical across the stop.
                 conv = Conversation(key, self._spawn, fence=conv.fence,
                                   max_failovers=self._max_failovers, env_source=self._env_source,
+                                  permission_mode=self._permission_mode,
                                   resume_store_path=self._resume_store_path,
                                   resume_scope=self._resume_scope)
                 self._conversations[key] = conv
@@ -2815,6 +2822,7 @@ class Registry:
                 conv = self._conversations[key] = Conversation(key, self._spawn,
                                                             max_failovers=self._max_failovers,
                                                             env_source=self._env_source,
+                                                            permission_mode=self._permission_mode,
                                                             resume_store_path=self._resume_store_path,
                                                             resume_scope=self._resume_scope)
             elif self._env_source is not None:
@@ -2828,7 +2836,7 @@ class Registry:
 
     def guest(self) -> Conversation:
         return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers,
-                            env_source=self._env_source)
+                            env_source=self._env_source, permission_mode=self._permission_mode)
 
     def close_all(self) -> None:
         with self._lock:

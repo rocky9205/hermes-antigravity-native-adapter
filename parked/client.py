@@ -30,6 +30,7 @@ from .conversation import (
     default_max_failovers,
 )
 from .usage_store import parked_state_path
+from .workspace_permissions import require_workspace_settings, workspace_mode_for_args
 
 ACP_MARKER_BASE_URL = "acp://antigravity-mcp"
 THINKING_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL"  # low|medium|high|xhigh; overrides reasoning_effort
@@ -195,8 +196,14 @@ def _registry(
     )
     source = source_env or {}
     native_mode = str(source.get("HERMES_ANTIGRAVITY_NATIVE_TOOLS", "")).lower() in ("1", "true", "yes")
+    permission_mode = "workspace" if workspace_mode_for_args(
+        args, native_tools=native_mode,
+        native_cwd=str(source.get("HERMES_ANTIGRAVITY_NATIVE_CWD", "")),
+    ) else "ask"
+    if permission_mode == "workspace":
+        require_workspace_settings(str(source.get("HERMES_ANTIGRAVITY_NATIVE_CWD", "")))
     native_scope = (
-        "native-v1:" + str(source.get("HERMES_ANTIGRAVITY_NATIVE_CWD", ""))
+        "native-v1:" + permission_mode + ":" + str(source.get("HERMES_ANTIGRAVITY_NATIVE_CWD", ""))
         if native_mode else ""
     )
     key = (resolved_owner, resolved_iso, command, tuple(args), native_scope)
@@ -216,6 +223,7 @@ def _registry(
             reg = _registries[key] = Registry(
                 _spawn_factory(command, args, env_state=env_state, env_lock=env_lock),
                 env_source=source_env,
+                permission_mode=permission_mode,
                 resume_store_path=resume_store,
                 resume_scope=resume_scope,
             )

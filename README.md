@@ -8,6 +8,7 @@ An independent Hermes Agent model provider that connects to Google's official `a
 - A session-scoped permission bridge that binds the ACP tool call to its arguments, working directory, and Hermes approval decision. Missing, expired, or malformed approvals are denied.
 - A required Antigravity `force_ask` workspace hook for commands and writes. The adapter refuses native mode when the hook is absent or changed.
 - A separate ACP resume scope for native mode, so it does not reuse checkpoints from the upstream tool mode.
+- Optional workspace permissions: edits inside the workspace and terminal commands inside Antigravity's sandbox can run without a prompt; permission requests outside that boundary still reach Hermes for one-time approval.
 
 ## Requirements and installation
 
@@ -29,6 +30,8 @@ HERMES_ANTIGRAVITY_NATIVE_CWD=/absolute/path/to/workspace
 ```
 
 The last two lines are configuration values, not shell commands. Restart the Hermes profile after changing them. The exact method for setting profile environment variables depends on the Hermes installation.
+
+For workspace permissions, use `"process_args": ["acp", "--sandbox", "--add-dir", "/absolute/path/to/workspace"]` in `launch_config.json` and remove this plugin's `hermes-native-approval` force-ask hook from the workspace. The `--add-dir` path must match `HERMES_ANTIGRAVITY_NATIVE_CWD` after resolving symlinks. The ACP server reads its policy from `~/.gemini/antigravity-cli/settings.json`; set `"agentMode": "accept-edits"`, `"enableTerminalSandbox": true`, `"toolPermission": "proceed-in-sandbox"`, and `"permissions": {"allow": ["write_file(/absolute/path/to/workspace)"]}`. The exact `write_file` rule makes ACP mount the workspace read-write in the sandbox. This is a user-level Antigravity CLI setting, so it affects other CLI sessions for that OS user. The plugin checks these values on each turn and refuses workspace mode if the policy becomes more permissive or contains broader allow rules. Without this setup, keep the force-ask hook and the default `agy acp` arguments for one-time approval of each command and write.
 
 ## Permissions and limits
 
