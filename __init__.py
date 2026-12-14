@@ -146,6 +146,17 @@ class AntigravityACPProfile(ProviderProfile):
         self._login_probe_cache: tuple[float, bool] | None = None
         self._models_cache: tuple[float, list[dict[str, Any]]] | None = None
 
+    def reasoning_effort_overrides(self, model: str | None = None) -> dict[str, str] | None:
+        """agy encodes the thinking tier inside the model id (gemini-4-*-low|medium|high|xhigh);
+        the orchestrator models offer no tier at all, so forwarding a level makes ACP reject the
+        session with -32602 ("Thinking level X is not offered for model Y"). Fold every Hermes
+        level down to "none" for those models; tier-capable ids keep the level as sent.
+        """
+        if model and "orchestrator" in str(model).lower():
+            return {level: "none" for level in
+                    ("minimal", "low", "medium", "high", "xhigh", "max")}
+        return None
+
     def _cached_login_probe(self) -> bool | None:
         entry = self._login_probe_cache
         if entry is not None and time.monotonic() < entry[0]:
