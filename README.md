@@ -53,3 +53,6 @@ The native approval path was exercised on Ubuntu 24.04 in a Hermes group with on
 ## License and origin
 
 MIT. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). This fork contains substantial code from the upstream project; original author attribution is retained.
+
+> **Note:** this repo is archived — the canonical copy now ships inside the fork at
+> `rocky9205/hermes-agent` → `plugins/model-providers/hermes-antigravity-native-adapter/` (branch `legacy/rocky-main`).
